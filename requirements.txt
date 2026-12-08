@@ -1,0 +1,8 @@
+
+opencv-python
+ultralytics
+numpy
+shapely
+streamlit
+pandas
+pytest
