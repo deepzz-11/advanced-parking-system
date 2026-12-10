@@ -31,3 +31,6 @@ outputs/
 
 # Windows files
 Thumbs.db
+
+# YOLO model weights
+*.pt

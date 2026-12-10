@@ -1,0 +1,564 @@
+
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+
+    <style>
+        * {
+            box-sizing: border-box;
+        }
+
+        body {
+            margin: 0;
+            padding: 10px;
+            background: #111827;
+            color: white;
+            font-family: Arial, sans-serif;
+        }
+
+        .container {
+            width: 100%;
+            max-width: 660px;
+            margin: auto;
+        }
+
+        .video-container {
+            position: relative;
+            width: 100%;
+            aspect-ratio: 4 / 3;
+            background: #000;
+            overflow: hidden;
+            border: 2px solid #374151;
+            border-radius: 8px;
+        }
+
+        video, canvas {
+            position: absolute;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+            object-fit: fill;
+        }
+
+        video {
+            z-index: 1;
+        }
+
+        canvas {
+            z-index: 2;
+            cursor: crosshair;
+        }
+
+        .controls {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-top: 12px;
+        }
+
+        button {
+            border: none;
+            border-radius: 6px;
+            padding: 11px 16px;
+            font-size: 14px;
+            font-weight: bold;
+            cursor: pointer;
+        }
+
+        button:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+
+        #saveButton {
+            background: #16a34a;
+            color: white;
+        }
+
+        #undoButton {
+            background: #2563eb;
+            color: white;
+        }
+
+        #clearButton {
+            background: #dc2626;
+            color: white;
+        }
+
+        #stopCameraButton {
+            background: #b45309;
+            color: white;
+        }
+
+        #startCameraButton {
+            background: #0f766e;
+            color: white;
+        }
+
+        #status {
+            margin-top: 10px;
+            font-size: 13px;
+            color: #d1d5db;
+        }
+
+        .instructions {
+            margin-top: 10px;
+            font-size: 13px;
+            line-height: 1.6;
+            color: #d1d5db;
+        }
+    </style>
+</head>
+
+<body>
+
+<div class="container">
+
+    <div class="video-container">
+
+        <video id="video" autoplay muted playsinline></video>
+
+        <canvas id="canvas" width="640" height="480"></canvas>
+
+    </div>
+
+    <div class="controls">
+
+        <button id="undoButton">Undo Point</button>
+
+        <button id="clearButton">Clear Points</button>
+
+        <button id="saveButton">Save Parking ROI</button>
+
+        <button id="stopCameraButton">Stop Webcam</button>
+
+        <button id="startCameraButton">Start Webcam</button>
+
+    </div>
+
+    <div id="status">Starting webcam...</div>
+
+    <div class="instructions">
+        <strong>Instructions</strong><br>
+        1. Click on the webcam image to mark polygon corners.<br>
+        2. Select at least three points around a parking space.<br>
+        3. Click Save Parking ROI to save the new slot.<br>
+        4. Click Stop Webcam before opening Live Monitoring.
+    </div>
+
+</div>
+
+<script>
+
+// ==================================================
+// STREAMLIT COMMUNICATION
+// ==================================================
+
+function sendToStreamlit(type, data = {}) {
+
+    window.parent.postMessage({
+        isStreamlitMessage: true,
+        type: type,
+        ...data
+    }, "*");
+
+}
+
+
+// ==================================================
+// ELEMENTS
+// ==================================================
+
+const video = document.getElementById("video");
+const canvas = document.getElementById("canvas");
+const ctx = canvas.getContext("2d");
+
+const saveButton = document.getElementById("saveButton");
+const undoButton = document.getElementById("undoButton");
+const clearButton = document.getElementById("clearButton");
+const stopCameraButton = document.getElementById("stopCameraButton");
+const startCameraButton = document.getElementById("startCameraButton");
+const status = document.getElementById("status");
+
+
+// ==================================================
+// STATE
+// ==================================================
+
+let points = [];
+let cameraStream = null;
+let cameraStarted = false;
+let savePending = false;
+let currentResetToken = null;
+
+const componentInstanceId =
+    Date.now().toString() + "-" +
+    Math.random().toString(36).substring(2, 12);
+
+let saveCounter = 0;
+
+
+// ==================================================
+// START WEBCAM
+// ==================================================
+
+async function startCamera() {
+
+    if (cameraStarted) return;
+
+    try {
+
+        status.textContent = "Connecting to webcam...";
+
+        cameraStream =
+            await navigator.mediaDevices.getUserMedia({
+
+                video: {
+                    width: { ideal: 640 },
+                    height: { ideal: 480 }
+                },
+
+                audio: false
+            });
+
+        video.srcObject = cameraStream;
+
+        await video.play();
+
+        cameraStarted = true;
+
+        startCameraButton.disabled = true;
+        stopCameraButton.disabled = false;
+
+        status.textContent =
+            "Webcam connected. Draw a parking slot.";
+
+        drawCanvas();
+
+    } catch (error) {
+
+        status.textContent =
+            "Webcam error: " + error.message;
+
+        console.error(error);
+
+    }
+}
+
+
+// ==================================================
+// STOP WEBCAM
+// ==================================================
+
+function stopCamera() {
+
+    if (cameraStream) {
+
+        cameraStream.getTracks().forEach(track => {
+            track.stop();
+        });
+
+        cameraStream = null;
+    }
+
+    cameraStarted = false;
+
+    video.pause();
+    video.srcObject = null;
+
+    startCameraButton.disabled = false;
+    stopCameraButton.disabled = true;
+
+    status.textContent =
+        "Webcam released. You can start Live Monitoring.";
+
+}
+
+
+// ==================================================
+// DRAW ONLY THE CURRENTLY SELECTED POLYGON
+// IMPORTANT: SAVED ROIS ARE NOT DRAWN HERE.
+// ==================================================
+
+function drawCanvas() {
+
+    ctx.clearRect(
+        0,
+        0,
+        canvas.width,
+        canvas.height
+    );
+
+    // Do not draw previously saved ROIs.
+    // Only display points selected in this session.
+
+    if (points.length === 0) {
+        return;
+    }
+
+    ctx.beginPath();
+
+    ctx.moveTo(
+        points[0][0],
+        points[0][1]
+    );
+
+    for (let i = 1; i < points.length; i++) {
+
+        ctx.lineTo(
+            points[i][0],
+            points[i][1]
+        );
+
+    }
+
+    if (points.length >= 3) {
+        ctx.closePath();
+    }
+
+    ctx.strokeStyle = "#facc15";
+    ctx.lineWidth = 3;
+    ctx.stroke();
+
+    // Draw selected points.
+
+    points.forEach((point, index) => {
+
+        ctx.beginPath();
+
+        ctx.arc(
+            point[0],
+            point[1],
+            5,
+            0,
+            Math.PI * 2
+        );
+
+        ctx.fillStyle = "#facc15";
+        ctx.fill();
+
+        ctx.fillStyle = "#ffffff";
+        ctx.font = "12px Arial";
+
+        ctx.fillText(
+            String(index + 1),
+            point[0] + 8,
+            point[1] - 8
+        );
+
+    });
+
+}
+
+
+// ==================================================
+// ADD POLYGON POINT
+// ==================================================
+
+canvas.addEventListener("click", function(event) {
+
+    if (!cameraStarted || savePending) {
+        return;
+    }
+
+    const rect = canvas.getBoundingClientRect();
+
+    const scaleX = canvas.width / rect.width;
+    const scaleY = canvas.height / rect.height;
+
+    const x = Math.round(
+        (event.clientX - rect.left) * scaleX
+    );
+
+    const y = Math.round(
+        (event.clientY - rect.top) * scaleY
+    );
+
+    points.push([x, y]);
+
+    status.textContent =
+        points.length + " points selected.";
+
+    drawCanvas();
+
+});
+
+
+// ==================================================
+// UNDO POINT
+// ==================================================
+
+undoButton.addEventListener("click", function() {
+
+    if (savePending) return;
+
+    points.pop();
+
+    status.textContent =
+        points.length + " points selected.";
+
+    drawCanvas();
+
+});
+
+
+// ==================================================
+// CLEAR CURRENT POLYGON
+// ==================================================
+
+clearButton.addEventListener("click", function() {
+
+    if (savePending) return;
+
+    points = [];
+
+    status.textContent = "Current polygon cleared.";
+
+    drawCanvas();
+
+});
+
+
+// ==================================================
+// SAVE ROI
+// ==================================================
+
+saveButton.addEventListener("click", function() {
+
+    if (!cameraStarted || savePending) {
+        return;
+    }
+
+    if (points.length < 3) {
+
+        status.textContent =
+            "Please select at least three points.";
+
+        return;
+    }
+
+    const pointsToSave = points.map(point => [
+        point[0],
+        point[1]
+    ]);
+
+    const requestId =
+        componentInstanceId + "-" + (++saveCounter);
+
+    savePending = true;
+
+    saveButton.disabled = true;
+
+    status.textContent = "Saving parking slot...";
+
+    sendToStreamlit(
+        "streamlit:setComponentValue",
+        {
+            value: {
+                action: "save_roi",
+                request_id: requestId,
+                points: pointsToSave
+            },
+            dataType: "json"
+        }
+    );
+
+});
+
+
+// ==================================================
+// CAMERA BUTTONS
+// ==================================================
+
+stopCameraButton.addEventListener(
+    "click",
+    stopCamera
+);
+
+startCameraButton.addEventListener(
+    "click",
+    startCamera
+);
+
+
+// ==================================================
+// RECEIVE STREAMLIT UPDATES
+// ==================================================
+
+window.addEventListener("message", function(event) {
+
+    const message = event.data;
+
+    if (!message || !message.type) {
+        return;
+    }
+
+    if (message.type === "streamlit:render") {
+
+        const args = message.args || {};
+
+        const newResetToken = args.reset_token ?? 0;
+
+        // Clear polygon only after a successful save.
+
+        if (
+            currentResetToken !== null &&
+            newResetToken !== currentResetToken
+        ) {
+
+            points = [];
+
+            savePending = false;
+
+            saveButton.disabled = false;
+
+            status.textContent =
+                "Slot saved. Draw the next parking slot.";
+
+        }
+
+        currentResetToken = newResetToken;
+
+        drawCanvas();
+
+    }
+
+});
+
+
+// ==================================================
+// INITIALIZE
+// ==================================================
+
+sendToStreamlit(
+    "streamlit:componentReady",
+    {
+        apiVersion: 1
+    }
+);
+
+sendToStreamlit(
+    "streamlit:setFrameHeight",
+    {
+        height: 700
+    }
+);
+
+
+// ==================================================
+// CLEANUP
+// ==================================================
+
+window.addEventListener("pagehide", stopCamera);
+window.addEventListener("beforeunload", stopCamera);
+
+
+// Start webcam automatically.
+
+startCamera();
+
+</script>
+
+</body>
+</html>
